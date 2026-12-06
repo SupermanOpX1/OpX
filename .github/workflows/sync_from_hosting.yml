@@ -291,6 +291,10 @@ jobs:
             "${VERSION}/libCrashSight.so"
 
           sync_file \
+            "${BASE_VERSION}/libVisCheck.so" \
+            "${VERSION}/libVisCheck.so"
+
+          sync_file \
             "${BASE_ROOT}/libsupermanauth.so" \
             "libsupermanauth.so"
 
