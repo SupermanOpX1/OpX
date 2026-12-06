@@ -1,4 +1,4 @@
-name: Mirror hosting -> GitHub (mixed paths + auto filename)
+name: Mirror hosting -> GitHub (full recursive sync)
 
 on:
   workflow_dispatch:
@@ -31,272 +31,140 @@ jobs:
           git fetch origin main
           git checkout -B main origin/main
 
-      - name: Mirror hosting
+      - name: Mirror hosting recursively
         shell: bash
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from html.parser import HTMLParser
 
-          # ===== GLOBAL VERSION & URLS =====
-          VERSION="4.7"
+          BASE_URL = "https://nskmedia.net/rizwan/"
+          BASE_HOST = urllib.parse.urlparse(BASE_URL).netloc
+          BASE_PATH = urllib.parse.urlparse(BASE_URL).path
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+          PRESERVE_TOP = {".git", ".github", ".gitignore", "README.md", "LICENSE"}
 
-          BASE_ROOT="https://nskmedia.net/rizwan"
-          BASE_VERSION="${BASE_ROOT}/${VERSION}"
-          BASE_BPDLL="${BASE_ROOT}/BpDllUpdates"
+          class LinkExtractor(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.hrefs = []
 
-          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+              def handle_starttag(self, tag, attrs):
+                  if tag.lower() == "a":
+                      for k, v in attrs:
+                          if k.lower() == "href" and v:
+                              self.hrefs.append(v)
 
-          # Versioned folders (e.g. 4.7/GL)
-          FOLDERS_VERSION=(GL KR TW VNG)
+          def fetch(url, method="GET", timeout=30):
+              req = urllib.request.Request(url, method=method, headers={"User-Agent": UA})
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as resp:
+                      data = resp.read() if method == "GET" else b""
+                      return resp.status, data
+              except urllib.error.HTTPError as e:
+                  return e.code, b""
+              except Exception as e:
+                  print(f"Warn: request failed for {url}: {e}", file=sys.stderr)
+                  return 0, b""
 
-          # Root folders (e.g. ./BGMI)
-          FOLDERS_ROOT=(BGMI GLITCH LDPLAYER LOG TEST1 TEST2 TEST3 TEST4)
+          visited_dirs = set()
+          discovered_files = {}
 
-          # Known subfolders under BpDllUpdates (from cPanel)
-          KNOWN_BPDLL_SUBFOLDERS=(EOMAX Loki MrEslam Shadow SuperRussia)
-          BPDLL_SUBFOLDERS=("${KNOWN_BPDLL_SUBFOLDERS[@]}")
+          def crawl(dir_url):
+              if dir_url in visited_dirs:
+                  return
+              visited_dirs.add(dir_url)
 
-          FALLBACK_DEFAULT=("libopenplatform.so")
+              status, body = fetch(dir_url, method="GET", timeout=20)
+              if status != 200:
+                  print(f"Warn: directory {dir_url} returned HTTP {status}", file=sys.stderr)
+                  if dir_url == BASE_URL:
+                      sys.exit(f"Aborting: root {BASE_URL} returned HTTP {status}")
+                  return
 
-          # Discover directories inside a given folder URL (e.g. BpDllUpdates/)
-          discover_subfolders () {
-            local folder_url="$1"
-            local html code
+              cur_path = urllib.parse.urlparse(dir_url).path
+              parser = LinkExtractor()
+              parser.feed(body.decode("utf-8", errors="replace"))
 
-            html="$(mktemp)"
+              for href in parser.hrefs:
+                  if href.startswith("?") or href.startswith("#"):
+                      continue
+                  full_url = urllib.parse.urljoin(dir_url, href)
+                  parsed = urllib.parse.urlparse(full_url)
+                  if parsed.netloc != BASE_HOST:
+                      continue
+                  if parsed.query or parsed.fragment:
+                      continue
+                  if not parsed.path.startswith(BASE_PATH):
+                      continue
+                  if len(parsed.path) <= len(cur_path):
+                      continue
+                  if not parsed.path.startswith(cur_path):
+                      continue
 
-            code="$(curl -L -A "$UA" -sS \
-              -o "$html" \
-              -w "%{http_code}" \
-              "${folder_url}/" || true)"
+                  clean_url = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+                  if parsed.path.endswith("/"):
+                      crawl(clean_url)
+                  else:
+                      rel = urllib.parse.unquote(parsed.path[len(BASE_PATH):]).lstrip("/")
+                      if not rel or ".." in rel.split("/"):
+                          continue
+                      discovered_files[rel] = clean_url
 
-            if [[ "$code" != "200" ]]; then
-              rm -f "$html"
-              return 1
-            fi
+          crawl(BASE_URL)
+          print(f"Discovered {len(discovered_files)} files across {len(visited_dirs)} directories.")
+          if not discovered_files:
+              sys.exit("Aborting: no files discovered from root directory.")
 
-            grep -Eo 'href="[^"]+/"' "$html" \
-              | sed 's/^href="//; s/"$//' \
-              | grep -vE '^\?|^/|^\.\./' \
-              | sed 's#/$##' \
-              | sort -u || true
+          for rel_path, file_url in sorted(discovered_files.items()):
+              status, data = fetch(file_url, method="GET", timeout=60)
+              if status == 404:
+                  if os.path.isfile(rel_path):
+                      os.remove(rel_path)
+                      print(f"Removed: {rel_path} (404 on server)")
+                  continue
+              if status != 200:
+                  print(f"Skipped: {rel_path} (HTTP {status})")
+                  continue
 
-            rm -f "$html"
-          }
+              parent = os.path.dirname(rel_path)
+              if parent:
+                  os.makedirs(parent, exist_ok=True)
 
-          # Discover files inside a given folder URL
-          discover_files () {
-            local folder_url="$1"
-            local html code
+              new_sha = hashlib.sha256(data).hexdigest()
+              if os.path.isfile(rel_path):
+                  with open(rel_path, "rb") as f:
+                      old_sha = hashlib.sha256(f.read()).hexdigest()
+                  if new_sha == old_sha:
+                      continue
+                  action = "Updated"
+              else:
+                  action = "Added"
 
-            html="$(mktemp)"
+              with open(rel_path, "wb") as f:
+                  f.write(data)
+              print(f"{action}: {rel_path} ({len(data)} bytes)")
 
-            code="$(curl -L -A "$UA" -sS \
-              -o "$html" \
-              -w "%{http_code}" \
-              "${folder_url}/" || true)"
-
-            if [[ "$code" != "200" ]]; then
-              rm -f "$html"
-              return 1
-            fi
-
-            grep -Eo 'href="[^"]+"' "$html" \
-              | sed 's/^href="//; s/"$//' \
-              | grep -vE '^\?|^/|^\.\./|/$' \
-              | grep -E '\.' \
-              | sort -u || true
-
-            rm -f "$html"
-          }
-
-          # Fallback file list if directory indexing is 403 or disabled
-          fallback_for_folder () {
-            local folder="$1"
-
-            # Check if this folder belongs to BpDllUpdates subfolders
-            for bsf in "${BPDLL_SUBFOLDERS[@]}"; do
-              if [[ "$folder" == "$bsf" ]]; then
-                printf "%s\n" \
-                  "ChineseEgg.dll" \
-                  "SUPERMAN-OFFICIAL.exe" \
-                  "libopenplatform.so" \
-                  "libCrashSight.so" \
-                  "${folder}.dll" \
-                  "${folder}.exe" \
-                  "bp.dll" \
-                  "bypass.dll"
-                return 0
-              fi
-            done
-
-            case "$folder" in
-              BGMI)
-                printf "%s\n" \
-                  "libopenplatform.so" \
-                  "libswappy.so"
-                ;;
-
-              LOG)
-                printf "%s\n" \
-                  "adb" \
-                  "AdbWinApi" \
-                  "libCrashSight.so"
-                ;;
-
-              BpDllUpdates)
-                printf "%s\n" \
-                  "status" \
-                  "version"
-                ;;
-
-              *)
-                printf "%s\n" "${FALLBACK_DEFAULT[@]}"
-                ;;
-            esac
-          }
-
-          sync_file () {
-            local url="$1"
-            local dest="$2"
-
-            mkdir -p "$(dirname "$dest")"
-
-            local tmp
-            tmp="$(mktemp)"
-
-            local code
-            code="$(curl -L -A "$UA" -sS \
-              -o "$tmp" \
-              -w "%{http_code}" \
-              "$url" || true)"
-
-            # File removed from hosting
-            if [[ "$code" == "404" ]]; then
-              rm -f "$tmp"
-              if [[ -f "$dest" ]]; then
-                echo "Removed: $dest (404 on server)"
-                rm -f "$dest"
-              fi
-              return 0
-            fi
-
-            # Ignore other HTTP errors
-            if [[ "$code" != "200" ]]; then
-              rm -f "$tmp"
-              return 0
-            fi
-
-            # New file
-            if [[ ! -f "$dest" ]]; then
-              echo "Added: $dest"
-              mv -f "$tmp" "$dest"
-              return 0
-            fi
-
-            # Compare existing file
-            local sha_new sha_old
-
-            sha_new="$(sha256sum "$tmp" | awk '{print $1}')"
-            sha_old="$(sha256sum "$dest" | awk '{print $1}')"
-
-            if [[ "$sha_new" == "$sha_old" ]]; then
-              rm -f "$tmp"
-              return 0
-            fi
-
-            # Updated file
-            echo "Updated: $dest"
-            mv -f "$tmp" "$dest"
-          }
-
-          process_folder () {
-            local folder="$1"
-            local base="$2"
-            local dest_prefix="$3"
-
-            local folder_url="${base}/${folder}"
-
-            mapfile -t files < <(
-              discover_files "$folder_url" || true
-            )
-
-            # Use fallback if directory listing cannot be discovered
-            if [[ "${#files[@]}" -eq 0 ]]; then
-              mapfile -t files < <(
-                fallback_for_folder "$folder"
-              )
-            fi
-
-            for fname in "${files[@]}"; do
-              [[ -z "$fname" ]] && continue
-              sync_file \
-                "${folder_url}/${fname}" \
-                "${dest_prefix}/${folder}/${fname}"
-            done
-          }
-
-          # ===== 1) VERSIONED FOLDERS =====
-          for f in "${FOLDERS_VERSION[@]}"; do
-            process_folder \
-              "$f" \
-              "$BASE_VERSION" \
-              "$VERSION"
-          done
-
-          # ===== 2) ROOT FOLDERS =====
-          for f in "${FOLDERS_ROOT[@]}"; do
-            process_folder \
-              "$f" \
-              "$BASE_ROOT" \
-              "."
-          done
-
-          # ===== 3) BPDLL UPDATES (SUBFOLDERS & FILES) =====
-          # Try dynamic discovery of subfolders inside BpDllUpdates
-          mapfile -t detected_bpdll_subfolders < <(
-            discover_subfolders "$BASE_BPDLL" || true
-          )
-
-          # Merge known subfolders with any newly discovered subfolders
-          combined_bpdll_subfolders=()
-          for sf in "${KNOWN_BPDLL_SUBFOLDERS[@]}" "${detected_bpdll_subfolders[@]}"; do
-            [[ -n "$sf" ]] && combined_bpdll_subfolders+=("$sf")
-          done
-
-          mapfile -t BPDLL_SUBFOLDERS < <(
-            printf "%s\n" "${combined_bpdll_subfolders[@]}" | sort -u
-          )
-
-          # Sync files inside each subfolder (EOMAX, Loki, MrEslam, Shadow, SuperRussia)
-          for sub in "${BPDLL_SUBFOLDERS[@]}"; do
-            process_folder \
-              "$sub" \
-              "$BASE_BPDLL" \
-              "BpDllUpdates"
-          done
-
-          # Sync any files directly placed in BpDllUpdates root
-          process_folder \
-            "BpDllUpdates" \
-            "$BASE_ROOT" \
-            "."
-
-          # ===== 4) INDIVIDUAL ROOT & VERSION FILES =====
-          sync_file \
-            "${BASE_VERSION}/status" \
-            "${VERSION}/status"
-
-          sync_file \
-            "${BASE_VERSION}/libCrashSight.so" \
-            "${VERSION}/libCrashSight.so"
-
-          sync_file \
-            "${BASE_VERSION}/libVisCheck.so" \
-            "${VERSION}/libVisCheck.so"
-
-          sync_file \
-            "${BASE_ROOT}/libsupermanauth.so" \
-            "libsupermanauth.so"
+          # Prune files deleted from hosting (only if server explicitly confirms 404)
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if not (root == "." and d in PRESERVE_TOP)]
+              for fn in files:
+                  if root == "." and fn in PRESERVE_TOP:
+                      continue
+                  rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
+                  if rel not in discovered_files:
+                      check_url = BASE_URL + urllib.parse.quote(rel)
+                      st, _ = fetch(check_url, method="HEAD", timeout=15)
+                      if st == 404:
+                          os.remove(rel)
+                          print(f"Removed: {rel} (404 on server)")
+          PY
 
       - name: Commit & push if changed
         shell: bash
