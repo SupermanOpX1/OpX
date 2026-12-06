@@ -14,31 +14,32 @@ jobs:
   sync:
     runs-on: ubuntu-latest
 
-    concurrency:
-      group: mirror-hosting-job
-      cancel-in-progress: true
-
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
-      - name: Sync to latest main
-        shell: bash
-        run: |
-          set -euo pipefail
-          git fetch origin main
-          git checkout -B main origin/main
+      - name: Restore sync metadata cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/mirror_meta.json
+          key: mirror-meta-${{ github.run_id }}
+          restore-keys: |
+            mirror-meta-
 
       - name: Mirror hosting recursively
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import concurrent.futures
           import hashlib
+          import json
           import os
           import sys
+          import threading
+          import time
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -49,6 +50,8 @@ jobs:
           BASE_PATH = urllib.parse.urlparse(BASE_URL).path
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
           PRESERVE_TOP = {".git", ".github", ".gitignore", "README.md", "LICENSE"}
+          META_PATH = "/tmp/mirror_meta.json"
+          MAX_WORKERS = 8
 
           class LinkExtractor(HTMLParser):
               def __init__(self):
@@ -61,97 +64,176 @@ jobs:
                           if k.lower() == "href" and v:
                               self.hrefs.append(v)
 
-          def fetch(url, method="GET", timeout=30):
-              req = urllib.request.Request(url, method=method, headers={"User-Agent": UA})
-              try:
-                  with urllib.request.urlopen(req, timeout=timeout) as resp:
-                      data = resp.read() if method == "GET" else b""
-                      return resp.status, data
-              except urllib.error.HTTPError as e:
-                  return e.code, b""
-              except Exception as e:
-                  print(f"Warn: request failed for {url}: {e}", file=sys.stderr)
-                  return 0, b""
+          def fetch(url, method="GET", timeout=30, retries=2):
+              for attempt in range(retries + 1):
+                  req = urllib.request.Request(url, method=method, headers={"User-Agent": UA})
+                  try:
+                      with urllib.request.urlopen(req, timeout=timeout) as resp:
+                          data = resp.read() if method == "GET" else b""
+                          headers = {k.lower(): v for k, v in resp.headers.items()}
+                          return resp.status, data, headers
+                  except urllib.error.HTTPError as e:
+                      if e.code in (429, 500, 502, 503, 504) and attempt < retries:
+                          time.sleep(0.5 * (attempt + 1))
+                          continue
+                      return e.code, b"", {}
+                  except Exception as e:
+                      if attempt < retries:
+                          time.sleep(0.5 * (attempt + 1))
+                          continue
+                      print(f"Warn: request failed for {url}: {e}", file=sys.stderr)
+                      return 0, b"", {}
 
-          visited_dirs = set()
-          discovered_files = {}
+          def file_sha256(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
 
-          def crawl(dir_url):
-              if dir_url in visited_dirs:
-                  return
-              visited_dirs.add(dir_url)
-
-              status, body = fetch(dir_url, method="GET", timeout=20)
+          def list_dir(dir_url):
+              status, body, _ = fetch(dir_url, method="GET", timeout=20)
               if status != 200:
                   print(f"Warn: directory {dir_url} returned HTTP {status}", file=sys.stderr)
                   if dir_url == BASE_URL:
                       sys.exit(f"Aborting: root {BASE_URL} returned HTTP {status}")
-                  return
+                  return [], []
 
               cur_path = urllib.parse.urlparse(dir_url).path
               parser = LinkExtractor()
               parser.feed(body.decode("utf-8", errors="replace"))
 
+              subdirs = []
+              files = []
               for href in parser.hrefs:
                   if href.startswith("?") or href.startswith("#"):
                       continue
                   full_url = urllib.parse.urljoin(dir_url, href)
                   parsed = urllib.parse.urlparse(full_url)
-                  if parsed.netloc != BASE_HOST:
+                  if parsed.netloc != BASE_HOST or parsed.query or parsed.fragment:
                       continue
-                  if parsed.query or parsed.fragment:
-                      continue
-                  if not parsed.path.startswith(BASE_PATH):
-                      continue
-                  if len(parsed.path) <= len(cur_path):
+                  if not parsed.path.startswith(BASE_PATH) or len(parsed.path) <= len(cur_path):
                       continue
                   if not parsed.path.startswith(cur_path):
                       continue
 
                   clean_url = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
                   if parsed.path.endswith("/"):
-                      crawl(clean_url)
+                      subdirs.append(clean_url)
                   else:
                       rel = urllib.parse.unquote(parsed.path[len(BASE_PATH):]).lstrip("/")
-                      if not rel or ".." in rel.split("/"):
-                          continue
-                      discovered_files[rel] = clean_url
+                      if rel and ".." not in rel.split("/"):
+                          files.append((rel, clean_url))
+              return subdirs, files
 
-          crawl(BASE_URL)
+          meta = {}
+          if os.path.isfile(META_PATH):
+              try:
+                  with open(META_PATH, "r", encoding="utf-8") as f:
+                      loaded = json.load(f)
+                      if isinstance(loaded, dict):
+                          meta = loaded
+              except Exception:
+                  meta = {}
+
+          visited_dirs = {BASE_URL}
+          discovered_files = {}
+
+          # Parallel BFS crawl across directories
+          with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+              pending = [BASE_URL]
+              while pending:
+                  futures = {pool.submit(list_dir, d): d for d in pending}
+                  pending = []
+                  for fut in concurrent.futures.as_completed(futures):
+                      subdirs, files = fut.result()
+                      for rel, url in files:
+                          discovered_files[rel] = url
+                      for sd in subdirs:
+                          if sd not in visited_dirs:
+                              visited_dirs.add(sd)
+                              pending.append(sd)
+
           print(f"Discovered {len(discovered_files)} files across {len(visited_dirs)} directories.")
           if not discovered_files:
               sys.exit("Aborting: no files discovered from root directory.")
 
-          for rel_path, file_url in sorted(discovered_files.items()):
-              status, data = fetch(file_url, method="GET", timeout=60)
+          io_lock = threading.Lock()
+          new_meta = {}
+
+          def sync_one(item):
+              rel_path, file_url = item
+              local_exists = os.path.isfile(rel_path)
+
+              # Fast path: HEAD check against cached metadata to skip unchanged binaries
+              if local_exists and rel_path in meta:
+                  cached = meta[rel_path]
+                  st, _, hdrs = fetch(file_url, method="HEAD", timeout=15)
+                  if st == 404:
+                      with io_lock:
+                          if os.path.isfile(rel_path):
+                              os.remove(rel_path)
+                              print(f"Removed: {rel_path} (404 on server)")
+                      return
+                  if st == 200:
+                      srv_len = hdrs.get("content-length", "")
+                      srv_lm = hdrs.get("last-modified", "")
+                      srv_etag = hdrs.get("etag", "")
+                      local_size = str(os.path.getsize(rel_path))
+                      if (
+                          srv_len == local_size
+                          and (srv_lm or srv_etag)
+                          and srv_lm == cached.get("last_modified", "")
+                          and srv_etag == cached.get("etag", "")
+                          and file_sha256(rel_path) == cached.get("sha256", "")
+                      ):
+                          with io_lock:
+                              new_meta[rel_path] = cached
+                          return
+
+              status, data, hdrs = fetch(file_url, method="GET", timeout=60)
               if status == 404:
-                  if os.path.isfile(rel_path):
-                      os.remove(rel_path)
-                      print(f"Removed: {rel_path} (404 on server)")
-                  continue
+                  with io_lock:
+                      if os.path.isfile(rel_path):
+                          os.remove(rel_path)
+                          print(f"Removed: {rel_path} (404 on server)")
+                  return
               if status != 200:
                   print(f"Skipped: {rel_path} (HTTP {status})")
-                  continue
-
-              parent = os.path.dirname(rel_path)
-              if parent:
-                  os.makedirs(parent, exist_ok=True)
+                  return
 
               new_sha = hashlib.sha256(data).hexdigest()
-              if os.path.isfile(rel_path):
-                  with open(rel_path, "rb") as f:
-                      old_sha = hashlib.sha256(f.read()).hexdigest()
-                  if new_sha == old_sha:
-                      continue
-                  action = "Updated"
-              else:
-                  action = "Added"
+              entry = {
+                  "size": str(len(data)),
+                  "last_modified": hdrs.get("last-modified", ""),
+                  "etag": hdrs.get("etag", ""),
+                  "sha256": new_sha,
+              }
 
+              if local_exists and file_sha256(rel_path) == new_sha:
+                  with io_lock:
+                      new_meta[rel_path] = entry
+                  return
+
+              action = "Updated" if local_exists else "Added"
+              parent = os.path.dirname(rel_path)
+              if parent:
+                  with io_lock:
+                      os.makedirs(parent, exist_ok=True)
               with open(rel_path, "wb") as f:
                   f.write(data)
+              with io_lock:
+                  new_meta[rel_path] = entry
               print(f"{action}: {rel_path} ({len(data)} bytes)")
 
-          # Prune files deleted from hosting (only if server explicitly confirms 404)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+              list(pool.map(sync_one, sorted(discovered_files.items())))
+
+          with open(META_PATH, "w", encoding="utf-8") as f:
+              json.dump(new_meta, f)
+
+          # Prune files deleted from hosting (confirming 404 in parallel)
+          to_check = []
           for root, dirs, files in os.walk("."):
               dirs[:] = [d for d in dirs if not (root == "." and d in PRESERVE_TOP)]
               for fn in files:
@@ -159,11 +241,18 @@ jobs:
                       continue
                   rel = os.path.relpath(os.path.join(root, fn), ".").replace("\\", "/")
                   if rel not in discovered_files:
-                      check_url = BASE_URL + urllib.parse.quote(rel)
-                      st, _ = fetch(check_url, method="HEAD", timeout=15)
-                      if st == 404:
-                          os.remove(rel)
-                          print(f"Removed: {rel} (404 on server)")
+                      to_check.append(rel)
+
+          if to_check:
+              def prune_one(rel):
+                  check_url = BASE_URL + urllib.parse.quote(rel)
+                  st, _, _ = fetch(check_url, method="HEAD", timeout=15)
+                  if st == 404:
+                      os.remove(rel)
+                      print(f"Removed: {rel} (404 on server)")
+
+              with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+                  list(pool.map(prune_one, to_check))
           PY
 
       - name: Commit & push if changed
@@ -184,16 +273,13 @@ jobs:
           git commit -m "Mirror hosting folders"
 
           for i in 1 2 3; do
-            git fetch origin main
-
-            git rebase origin/main || {
-              git rebase --abort || true
-            }
-
             if git push origin HEAD:main; then
               exit 0
             fi
-
+            git fetch --depth=50 origin main
+            git rebase origin/main || {
+              git rebase --abort || true
+            }
             sleep 2
           done
 
