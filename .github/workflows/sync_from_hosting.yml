@@ -51,7 +51,10 @@ jobs:
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
           PRESERVE_TOP = {".git", ".github", ".gitignore", "README.md", "LICENSE"}
           META_PATH = "/tmp/mirror_meta.json"
-          MAX_WORKERS = 8
+          MAX_WORKERS = 6
+          SKIP_EXTS = (".php",)
+          sync_errors = []
+          err_lock = threading.Lock()
 
           class LinkExtractor(HTMLParser):
               def __init__(self):
@@ -64,7 +67,7 @@ jobs:
                           if k.lower() == "href" and v:
                               self.hrefs.append(v)
 
-          def fetch(url, method="GET", timeout=30, retries=2):
+          def fetch(url, method="GET", timeout=30, retries=3):
               for attempt in range(retries + 1):
                   req = urllib.request.Request(url, method=method, headers={"User-Agent": UA})
                   try:
@@ -74,12 +77,12 @@ jobs:
                           return resp.status, data, headers
                   except urllib.error.HTTPError as e:
                       if e.code in (429, 500, 502, 503, 504) and attempt < retries:
-                          time.sleep(0.5 * (attempt + 1))
+                          time.sleep(1.5 * (attempt + 1))
                           continue
                       return e.code, b"", {}
                   except Exception as e:
                       if attempt < retries:
-                          time.sleep(0.5 * (attempt + 1))
+                          time.sleep(1.5 * (attempt + 1))
                           continue
                       print(f"Warn: request failed for {url}: {e}", file=sys.stderr)
                       return 0, b"", {}
@@ -94,7 +97,10 @@ jobs:
           def list_dir(dir_url):
               status, body, _ = fetch(dir_url, method="GET", timeout=20)
               if status != 200:
-                  print(f"Warn: directory {dir_url} returned HTTP {status}", file=sys.stderr)
+                  msg = f"Directory {dir_url} returned HTTP {status}"
+                  print(f"ERROR: {msg}", file=sys.stderr)
+                  with err_lock:
+                      sync_errors.append(msg)
                   if dir_url == BASE_URL:
                       sys.exit(f"Aborting: root {BASE_URL} returned HTTP {status}")
                   return [], []
@@ -163,6 +169,8 @@ jobs:
 
           def sync_one(item):
               rel_path, file_url = item
+              if rel_path.lower().endswith(SKIP_EXTS):
+                  return
               local_exists = os.path.isfile(rel_path)
 
               # Fast path: HEAD check against cached metadata to skip unchanged binaries
@@ -199,7 +207,10 @@ jobs:
                           print(f"Removed: {rel_path} (404 on server)")
                   return
               if status != 200:
-                  print(f"Skipped: {rel_path} (HTTP {status})")
+                  msg = f"{rel_path} failed with HTTP {status}"
+                  print(f"ERROR: {msg}", file=sys.stderr)
+                  with err_lock:
+                      sync_errors.append(msg)
                   return
 
               new_sha = hashlib.sha256(data).hexdigest()
@@ -253,6 +264,12 @@ jobs:
 
               with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
                   list(pool.map(prune_one, to_check))
+
+          if sync_errors:
+              print(f"\n=== SYNC FAILED ({len(sync_errors)} error(s)) ===", file=sys.stderr)
+              for e in sync_errors:
+                  print(f"  - {e}", file=sys.stderr)
+              sys.exit(1)
           PY
 
       - name: Commit & push if changed
